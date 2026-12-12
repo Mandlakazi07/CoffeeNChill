@@ -1,59 +1,122 @@
-/* 
- * Code Attribution:
- * Title: ASP.NET Core Role-Based Authorization
- * Author: Microsoft Learn
- * Date: 30 October 2026
- * URL: https://learn.microsoft.com/en-us/aspnet/core/security/authorization/roles
- * Adapted for CoffeeNChill Menu endpoints.
- */
-
+using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
-// Handles public Menu viewing and Admin/Staff modifications
 namespace CoffeeNChillGateway.Controllers
 {
     [Route("api/[controller]")]
+
     [ApiController]
     public class MenuController : ControllerBase
     {
-        // Rubric Requirement: [AllowAnonymous] for GET /api/menu
+        private readonly HttpClient _httpClient;
+
+        public MenuController(IHttpClientFactory httpClientFactory)
+        {
+            _httpClient = httpClientFactory.CreateClient("Functions");
+        }
+
+        // Anyone can view the whole menu.
         [HttpGet]
         [AllowAnonymous]
-        public IActionResult GetMenu()
+        public async Task<IActionResult> GetMenu()
         {
-            var menu = new[]
-            {
-                new { Id = 1, Item = "Espresso", Price = 25.00 },
-                new { Id = 2, Item = "Cappuccino", Price = 32.00 },
-                new { Id = 3, Item = "Croissant", Price = 28.00 }
-            };
-            return Ok(menu);
+            HttpResponseMessage response = await _httpClient.GetAsync(
+                "menu",
+                HttpContext.RequestAborted);
+
+            return await ForwardResponseAsync(response, HttpContext.RequestAborted);
         }
 
-        // Rubric Requirement: [Authorize(Roles="Admin,Staff")] for POST
+        // Anyone can view the menu for one category.
+        [HttpGet("category/{category}")]
+        [AllowAnonymous]
+        public async Task<IActionResult> GetMenuByCategory(string category)
+        {
+            string route = $"menu/category/{Uri.EscapeDataString(category)}";
+
+            HttpResponseMessage response = await _httpClient.GetAsync(
+                route,
+                HttpContext.RequestAborted);
+
+            return await ForwardResponseAsync(response, HttpContext.RequestAborted);
+        }
+
+        // Only Admin and Staff can add menu items.
         [HttpPost]
         [Authorize(Roles = "Admin,Staff")]
-        public IActionResult AddMenuItem([FromBody] string itemName)
+        public async Task<IActionResult> AddMenuItem([FromBody] JsonElement menuItemRequest)
         {
-            // Placeholder logic for adding an item
-            return Ok(new { message = $"Item '{itemName}' added by {User.Identity?.Name}." });
+            var content = new StringContent(
+                menuItemRequest.GetRawText(),
+                Encoding.UTF8,
+                "application/json");
+
+            HttpResponseMessage response = await _httpClient.PostAsync(
+                "menu",
+                content,
+                HttpContext.RequestAborted);
+
+            return await ForwardResponseAsync(response, HttpContext.RequestAborted);
         }
 
-        // Rubric Requirement: [Authorize(Roles="Admin,Staff")] for PUT
-        [HttpPut("{id}")]
+        // Only Admin and Staff can update menu items.
+        // The Functions route is menu/{category}/{id}, so both values are needed.
+        [HttpPut("{category}/{id}")]
         [Authorize(Roles = "Admin,Staff")]
-        public IActionResult UpdateMenuItem(int id, [FromBody] string newItemName)
+        public async Task<IActionResult> UpdateMenuItem(
+            string category,
+            string id,
+            [FromBody] JsonElement menuItemRequest)
         {
-            return Ok(new { message = $"Item {id} updated to '{newItemName}' by {User.Identity?.Name}." });
+            string route =
+                $"menu/{Uri.EscapeDataString(category)}/{Uri.EscapeDataString(id)}";
+
+            var content = new StringContent(
+                menuItemRequest.GetRawText(),
+                Encoding.UTF8,
+                "application/json");
+
+            HttpResponseMessage response = await _httpClient.PutAsync(
+                route,
+                content,
+                HttpContext.RequestAborted);
+
+            return await ForwardResponseAsync(response, HttpContext.RequestAborted);
         }
 
-        // Rubric Requirement: [Authorize(Roles="Admin,Staff")] for DELETE
-        [HttpDelete("{id}")]
+        // Only Admin and Staff can delete menu items.
+        [HttpDelete("{category}/{id}")]
         [Authorize(Roles = "Admin,Staff")]
-        public IActionResult DeleteMenuItem(int id)
+        public async Task<IActionResult> DeleteMenuItem(string category, string id)
         {
-            return Ok(new { message = $"Item {id} deleted by {User.Identity?.Name}." });
+            string route =
+                $"menu/{Uri.EscapeDataString(category)}/{Uri.EscapeDataString(id)}";
+
+            HttpResponseMessage response = await _httpClient.DeleteAsync(
+                route,
+                HttpContext.RequestAborted);
+
+            return await ForwardResponseAsync(response, HttpContext.RequestAborted);
+        }
+
+        // Forward the Azure Functions response to the client.
+        private static async Task<IActionResult> ForwardResponseAsync(
+            HttpResponseMessage response,
+            CancellationToken cancellationToken)
+        {
+            string responseBody =
+                await response.Content.ReadAsStringAsync(cancellationToken);
+
+            return new ContentResult
+            {
+                Content = responseBody,
+                ContentType =
+                    response.Content.Headers.ContentType?.ToString()
+                    ?? "application/json",
+                StatusCode = (int)response.StatusCode
+            };
         }
     }
-} 
+}
