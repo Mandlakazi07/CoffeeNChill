@@ -1,4 +1,3 @@
-
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
@@ -22,11 +21,11 @@ namespace CoffeeNChillGateway.Controllers
         [Authorize(Roles = "Admin,Staff")]
         public async Task<IActionResult> GetOrders()
         {
-            var response = await _httpClient.GetAsync(
+            HttpResponseMessage response = await _httpClient.GetAsync(
                 "orders",
                 HttpContext.RequestAborted);
 
-            return await ForwardResponseAsync(response);
+            return await ForwardResponseAsync(response, HttpContext.RequestAborted);
         }
 
         // Authenticated users can check an order.
@@ -36,11 +35,11 @@ namespace CoffeeNChillGateway.Controllers
         {
             string route = $"orders/{Uri.EscapeDataString(orderId)}";
 
-            var response = await _httpClient.GetAsync(
+            HttpResponseMessage response = await _httpClient.GetAsync(
                 route,
                 HttpContext.RequestAborted);
 
-            return await ForwardResponseAsync(response);
+            return await ForwardResponseAsync(response, HttpContext.RequestAborted);
         }
 
         // Authenticated users can check an order by date.
@@ -53,16 +52,16 @@ namespace CoffeeNChillGateway.Controllers
             string route =
                 $"orders/{Uri.EscapeDataString(orderDate)}/{Uri.EscapeDataString(orderId)}";
 
-            var response = await _httpClient.GetAsync(
+            HttpResponseMessage response = await _httpClient.GetAsync(
                 route,
                 HttpContext.RequestAborted);
 
-            return await ForwardResponseAsync(response);
+            return await ForwardResponseAsync(response, HttpContext.RequestAborted);
         }
 
-        // Authenticated users can submit orders.
+        // Anonymous users can queue an order.
         [HttpPost("queue")]
-        [Authorize]
+        [AllowAnonymous]
         public async Task<IActionResult> QueueOrder(
             [FromBody] JsonElement orderRequest)
         {
@@ -71,12 +70,12 @@ namespace CoffeeNChillGateway.Controllers
                 Encoding.UTF8,
                 "application/json");
 
-            var response = await _httpClient.PostAsync(
+            HttpResponseMessage response = await _httpClient.PostAsync(
                 "orders/queue",
                 content,
                 HttpContext.RequestAborted);
 
-            return await ForwardResponseAsync(response);
+            return await ForwardResponseAsync(response, HttpContext.RequestAborted);
         }
 
         // Only Admin and Staff can update order statuses.
@@ -94,20 +93,21 @@ namespace CoffeeNChillGateway.Controllers
                 Encoding.UTF8,
                 "application/json");
 
-            var response = await _httpClient.PutAsync(
+            HttpResponseMessage response = await _httpClient.PutAsync(
                 route,
                 content,
                 HttpContext.RequestAborted);
 
-            return await ForwardResponseAsync(response);
+            return await ForwardResponseAsync(response, HttpContext.RequestAborted);
         }
 
         // Forward the Azure Functions response to the client.
         private static async Task<IActionResult> ForwardResponseAsync(
-            HttpResponseMessage response)
+            HttpResponseMessage response,
+            CancellationToken cancellationToken)
         {
             string responseBody =
-                await response.Content.ReadAsStringAsync();
+                await response.Content.ReadAsStringAsync(cancellationToken);
 
             return new ContentResult
             {
