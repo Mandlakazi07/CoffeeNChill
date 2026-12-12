@@ -1,20 +1,12 @@
-/* 
- * Code Attribution:
- * Title: JWT Authentication and Azure Table Storage
- * Author: Microsoft Learn / Stack Overflow (BCrypt implementation)
- * Date: 30 October 2026
- * URL: https://learn.microsoft.com/en-us/aspnet/core/security/authentication/
- */
-
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.IdentityModel.Tokens;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
+using Azure;
 using Azure.Data.Tables;
 using CoffeeNChillGateway.Models;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.IdentityModel.Tokens;
 
-// Handles Login and Registration with BCrypt and JWT
 namespace CoffeeNChillGateway.Controllers
 {
     [Route("api/[controller]")]
@@ -23,38 +15,75 @@ namespace CoffeeNChillGateway.Controllers
     {
         private readonly IConfiguration _configuration;
         private readonly TableClient _tableClient;
+        private static bool _tableChecked;
+        private static readonly object _tableLock = new();
 
         public AuthController(IConfiguration configuration)
         {
             _configuration = configuration;
-            var connectionString = _configuration.GetConnectionString("AzureStorage") ?? _configuration["AzureStorage:ConnectionString"];
+
+            string? connectionString =
+                _configuration.GetConnectionString("AzureStorage")
+                ?? _configuration["AzureStorage:ConnectionString"];
+
+            if (string.IsNullOrWhiteSpace(connectionString))
+            {
+                throw new InvalidOperationException(
+                    "Azure Storage connection string is missing from configuration.");
+            }
+
             _tableClient = new TableClient(connectionString, "Users");
-            _tableClient.CreateIfNotExists();
+            EnsureTableExists();
+        }
+
+        private void EnsureTableExists()
+        {
+            if (_tableChecked)
+            {
+                return;
+            }
+
+            lock (_tableLock)
+            {
+                if (!_tableChecked)
+                {
+                    _tableClient.CreateIfNotExists();
+                    _tableChecked = true;
+                }
+            }
         }
 
         [HttpPost("register")]
         public async Task<IActionResult> Register([FromBody] RegisterRequest request)
         {
-            if (string.IsNullOrEmpty(request.Email) || string.IsNullOrEmpty(request.Password))
+            if (request == null ||
+                string.IsNullOrWhiteSpace(request.Email) ||
+                string.IsNullOrWhiteSpace(request.Password))
+            {
                 return BadRequest("Email and password are required.");
+            }
 
+            string normalizedEmail = request.Email.Trim().ToLowerInvariant();
             string passwordHash = BCrypt.Net.BCrypt.HashPassword(request.Password);
 
+            // Force public registrations to Customer so callers cannot self-assign Admin or Staff.
             var user = new UserProfile
             {
-                PartitionKey = request.Role,
-                RowKey = request.Email.ToLower(),
+                PartitionKey = "Customer",
+                RowKey = normalizedEmail,
                 PasswordHash = passwordHash,
-                FullName = request.FullName,
+                FullName = string.IsNullOrWhiteSpace(request.FullName)
+                    ? normalizedEmail
+                    : request.FullName.Trim(),
                 CreatedDate = DateTimeOffset.UtcNow
             };
 
             try
             {
-                await _tableClient.AddEntityAsync(user);
+                await _tableClient.AddEntityAsync(user, HttpContext.RequestAborted);
                 return Ok(new { message = "User registered successfully." });
             }
-            catch (Azure.RequestFailedException ex) when (ex.Status == 409)
+            catch (RequestFailedException ex) when (ex.Status == 409)
             {
                 return Conflict("User already exists.");
             }
@@ -63,31 +92,57 @@ namespace CoffeeNChillGateway.Controllers
         [HttpPost("login")]
         public async Task<IActionResult> Login([FromBody] LoginRequest request)
         {
+            if (request == null ||
+                string.IsNullOrWhiteSpace(request.Email) ||
+                string.IsNullOrWhiteSpace(request.Password))
+            {
+                return Unauthorized("Invalid email or password.");
+            }
+
             try
             {
-                var users = _tableClient.QueryAsync<UserProfile>(u => u.RowKey == request.Email.ToLower());
-                var user = await users.FirstOrDefaultAsync();
+                string normalizedEmail = request.Email.Trim().ToLowerInvariant();
+                UserProfile? user = null;
 
-                if (user == null || !BCrypt.Net.BCrypt.Verify(request.Password, user.PasswordHash))
+                await foreach (UserProfile candidate in _tableClient
+                    .QueryAsync<UserProfile>(
+                        u => u.RowKey == normalizedEmail,
+                        cancellationToken: HttpContext.RequestAborted))
+                {
+                    user = candidate;
+                    break;
+                }
+
+                if (user == null ||
+                    string.IsNullOrWhiteSpace(user.PasswordHash) ||
+                    !BCrypt.Net.BCrypt.Verify(request.Password, user.PasswordHash))
+                {
                     return Unauthorized("Invalid email or password.");
+                }
+
+                string jwtKey = _configuration["Jwt:Key"]
+                    ?? throw new InvalidOperationException("Jwt:Key is missing from configuration.");
 
                 var tokenHandler = new JwtSecurityTokenHandler();
-                var key = Encoding.UTF8.GetBytes(_configuration["Jwt:Key"]!);
+                byte[] key = Encoding.UTF8.GetBytes(jwtKey);
+
                 var tokenDescriptor = new SecurityTokenDescriptor
                 {
                     Subject = new ClaimsIdentity(new[]
                     {
-                        new Claim(ClaimTypes.Name, user.FullName),
+                        new Claim(ClaimTypes.Name, user.FullName ?? user.RowKey),
                         new Claim(ClaimTypes.Email, user.RowKey),
                         new Claim(ClaimTypes.Role, user.PartitionKey)
                     }),
                     Expires = DateTime.UtcNow.AddHours(2),
                     Issuer = _configuration["Jwt:Issuer"],
                     Audience = _configuration["Jwt:Audience"],
-                    SigningCredentials = new SigningCredentials(new SymmetricSecurityKey(key), SecurityAlgorithms.HmacSha256Signature)
+                    SigningCredentials = new SigningCredentials(
+                        new SymmetricSecurityKey(key),
+                        SecurityAlgorithms.HmacSha256Signature)
                 };
 
-                var token = tokenHandler.CreateToken(tokenDescriptor);
+                SecurityToken token = tokenHandler.CreateToken(tokenDescriptor);
                 return Ok(new { token = tokenHandler.WriteToken(token) });
             }
             catch (Exception)
