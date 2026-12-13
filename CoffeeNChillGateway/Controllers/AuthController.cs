@@ -4,6 +4,7 @@ using System.Text;
 using Azure;
 using Azure.Data.Tables;
 using CoffeeNChillGateway.Models;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.IdentityModel.Tokens;
 
@@ -13,6 +14,8 @@ namespace CoffeeNChillGateway.Controllers
     [ApiController]
     public class AuthController : ControllerBase
     {
+        private static readonly string[] AllowedRoles = { "Admin", "Staff", "Customer" };
+
         private readonly IConfiguration _configuration;
         private readonly TableClient _tableClient;
         private static bool _tableChecked;
@@ -53,6 +56,22 @@ namespace CoffeeNChillGateway.Controllers
             }
         }
 
+        // An email may only exist once, whatever its role, so login can never
+        // find two accounts with different roles for the same address.
+        private async Task<bool> EmailExistsAsync(string normalizedEmail)
+        {
+            await foreach (UserProfile existing in _tableClient
+                .QueryAsync<UserProfile>(
+                    u => u.RowKey == normalizedEmail,
+                    cancellationToken: HttpContext.RequestAborted))
+            {
+                return existing != null;
+            }
+
+            return false;
+        }
+
+        // Public registration. Always creates a Customer.
         [HttpPost("register")]
         public async Task<IActionResult> Register([FromBody] RegisterRequest request)
         {
@@ -64,6 +83,12 @@ namespace CoffeeNChillGateway.Controllers
             }
 
             string normalizedEmail = request.Email.Trim().ToLowerInvariant();
+
+            if (await EmailExistsAsync(normalizedEmail))
+            {
+                return Conflict("User already exists.");
+            }
+
             string passwordHash = BCrypt.Net.BCrypt.HashPassword(request.Password);
 
             // Force public registrations to Customer so callers cannot self-assign Admin or Staff.
@@ -82,6 +107,55 @@ namespace CoffeeNChillGateway.Controllers
             {
                 await _tableClient.AddEntityAsync(user, HttpContext.RequestAborted);
                 return Ok(new { message = "User registered successfully." });
+            }
+            catch (RequestFailedException ex) when (ex.Status == 409)
+            {
+                return Conflict("User already exists.");
+            }
+        }
+
+        // Admin only. Creates a Staff, Admin or Customer account.
+        [HttpPost("users")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> CreateUser([FromBody] CreateUserRequest request)
+        {
+            if (request == null ||
+                string.IsNullOrWhiteSpace(request.Email) ||
+                string.IsNullOrWhiteSpace(request.Password))
+            {
+                return BadRequest("Email and password are required.");
+            }
+
+            string? role = AllowedRoles.FirstOrDefault(r =>
+                string.Equals(r, request.Role, StringComparison.OrdinalIgnoreCase));
+
+            if (role == null)
+            {
+                return BadRequest("Role must be Admin, Staff or Customer.");
+            }
+
+            string normalizedEmail = request.Email.Trim().ToLowerInvariant();
+
+            if (await EmailExistsAsync(normalizedEmail))
+            {
+                return Conflict("User already exists.");
+            }
+
+            var user = new UserProfile
+            {
+                PartitionKey = role,
+                RowKey = normalizedEmail,
+                PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.Password),
+                FullName = string.IsNullOrWhiteSpace(request.FullName)
+                    ? normalizedEmail
+                    : request.FullName.Trim(),
+                CreatedDate = DateTimeOffset.UtcNow
+            };
+
+            try
+            {
+                await _tableClient.AddEntityAsync(user, HttpContext.RequestAborted);
+                return Ok(new { message = $"{role} account created." });
             }
             catch (RequestFailedException ex) when (ex.Status == 409)
             {
@@ -152,12 +226,21 @@ namespace CoffeeNChillGateway.Controllers
         }
     }
 
+    // Public registration: no role field, everyone who registers is a Customer.
     public class RegisterRequest
     {
         public string Email { get; set; } = string.Empty;
         public string Password { get; set; } = string.Empty;
         public string FullName { get; set; } = string.Empty;
-        public string Role { get; set; } = "Customer";
+    }
+
+    // Admin-only account creation: the role is chosen by the Admin.
+    public class CreateUserRequest
+    {
+        public string Email { get; set; } = string.Empty;
+        public string Password { get; set; } = string.Empty;
+        public string FullName { get; set; } = string.Empty;
+        public string Role { get; set; } = "Staff";
     }
 
     public class LoginRequest
